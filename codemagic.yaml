@@ -1,0 +1,57 @@
+workflows:
+  mcopt-ios:
+    name: mcopt Metal -> iOS
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+    scripts:
+      - name: Extract macOS dylib from jar
+        script: |
+          set -euo pipefail
+          JAR="mcopt-0_3_0-alpha_2.jar"
+          test -f "$JAR" || { echo "Thieu $JAR trong repo"; exit 1; }
+          cp "$JAR" mcopt-ios.jar
+          mkdir -p work
+          cd work
+          unzip -o -q ../mcopt-ios.jar natives/libmcmetal.dylib
+          echo "== BEFORE =="
+          vtool -show-build natives/libmcmetal.dylib
+          otool -L natives/libmcmetal.dylib
+
+      - name: Patch to iOS (platform tag + flat framework paths)
+        script: |
+          set -euo pipefail
+          cd work
+          F=natives/libmcmetal.dylib
+
+          # 1. macOS (platform 1) -> iOS (platform 2), minos 15.0, sdk 17.0
+          vtool -set-build-version ios 15.0 17.0 -replace -output "$F.new" "$F"
+          mv "$F.new" "$F"
+
+          # 2. .../X.framework/Versions/A/X -> .../X.framework/X  (iOS frameworks are flat)
+          for dep in $(otool -L "$F" | awk 'NR>1{print $1}' | grep '/Versions/' || true); do
+            new=$(echo "$dep" | sed -E 's#/Versions/[A-Za-z]+##')
+            echo "change: $dep -> $new"
+            install_name_tool -change "$dep" "$new" "$F"
+          done
+
+          # 3. ad-hoc sign (ky lai bang cert/TrollStore/JB khi dung tren iPhone)
+          codesign -f -s - "$F"
+
+          echo "== AFTER =="
+          vtool -show-build "$F"
+          otool -L "$F"
+          lipo -info "$F"
+
+      - name: Repack jar
+        script: |
+          set -euo pipefail
+          cd work
+          zip -u ../mcopt-ios.jar natives/libmcmetal.dylib
+          cd ..
+          unzip -l mcopt-ios.jar | grep libmcmetal
+
+    artifacts:
+      - mcopt-ios.jar
+      - work/natives/libmcmetal.dylib
