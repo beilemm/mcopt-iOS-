@@ -1,0 +1,74 @@
+workflows:
+  mcopt-ios:
+    name: mcopt Metal -> iOS (arm64 dylib)
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: latest
+      vars:
+        # Upstream mcopt version to patch (matched against release asset names)
+        MCOPT_VERSION: "0.3.0-alpha.2"
+        # Optional: direct URL to the upstream jar (overrides the lookup)
+        # MCOPT_JAR_URL: "https://..."
+        # Optional: GitHub token to avoid API rate limits
+        # GITHUB_TOKEN: ""
+    scripts:
+      - name: Fetch upstream mcopt jar
+        script: |
+          set -euo pipefail
+          mkdir -p build
+          OUT=build/mcopt-upstream.jar
+          if [ -n "${MCOPT_JAR_URL:-}" ]; then
+            curl -fsSL -o "$OUT" "$MCOPT_JAR_URL"
+          elif ls *.jar >/dev/null 2>&1; then
+            cp "$(ls *.jar | head -n1)" "$OUT"
+          else
+            URL=$(python3 - <<'PY'
+          import json, os, re, sys, urllib.request
+          def norm(s): return re.sub(r'[^a-z0-9]', '', s.lower())
+          want = norm(os.environ.get('MCOPT_VERSION', '0.3.0-alpha.2'))
+          h = {'User-Agent': 'mcopt-ios-build', 'Accept': 'application/vnd.github+json'}
+          if os.environ.get('GITHUB_TOKEN'):
+              h['Authorization'] = 'Bearer ' + os.environ['GITHUB_TOKEN']
+          req = urllib.request.Request('https://api.github.com/repos/noahdunnagan/mcopt/releases?per_page=100', headers=h)
+          for rel in json.load(urllib.request.urlopen(req)):
+              for a in rel.get('assets', []):
+                  n = a['name'].lower()
+                  if n.endswith('.jar') and 'sources' not in n and want in norm(n):
+                      print(a['browser_download_url']); sys.exit(0)
+          sys.exit(1)
+          PY
+            ) || { echo "ERROR: jar not found. Set MCOPT_JAR_URL or commit the jar to the repo root."; exit 1; }
+            curl -fsSL -o "$OUT" "$URL"
+          fi
+          unzip -l "$OUT" | grep -q 'natives/libmcmetal.dylib' || { echo "ERROR: no libmcmetal.dylib in jar"; exit 1; }
+
+      - name: Patch libmcmetal.dylib for iOS
+        script: |
+          set -euo pipefail
+          ROOT="$PWD"
+          OUT="build/mcopt-${MCOPT_VERSION}-ios.jar"
+          cp build/mcopt-upstream.jar "$OUT"
+          rm -rf build/work && mkdir -p build/work
+          ( cd build/work && unzip -o -q "$ROOT/$OUT" natives/libmcmetal.dylib )
+          F="$ROOT/build/work/natives/libmcmetal.dylib"
+          echo "== BEFORE =="; vtool -show-build "$F"; otool -L "$F"
+          # macOS -> iOS, min iOS 15.0, SDK 17.0
+          vtool -set-build-version ios 15.0 17.0 -replace -output "$F.new" "$F"
+          mv "$F.new" "$F"
+          # X.framework/Versions/A/X -> X.framework/X (flat iOS layout)
+          for dep in $(otool -L "$F" | awk 'NR>1{print $1}' | grep '/Versions/' || true); do
+            new=$(echo "$dep" | sed -E 's#/Versions/[A-Za-z]+##')
+            install_name_tool -change "$dep" "$new" "$F"
+          done
+          # Ad-hoc sign (re-sign with your own cert / TrollStore / JB on device)
+          codesign -f -s - "$F"
+          echo "== AFTER =="; vtool -show-build "$F"; otool -L "$F"; lipo -info "$F"
+          vtool -show-build "$F" | grep -qi 'platform IOS' || { echo "ERROR: not iOS"; exit 1; }
+          if otool -L "$F" | grep -q '/Versions/'; then echo "ERROR: macOS paths remain"; exit 1; fi
+          ( cd build/work && zip -u "$ROOT/$OUT" natives/libmcmetal.dylib )
+          cp "$F" build/libmcmetal.dylib
+
+    artifacts:
+      - build/mcopt-*-ios.jar
+      - build/libmcmetal.dylib
