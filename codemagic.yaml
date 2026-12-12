@@ -225,16 +225,16 @@ workflows:
       - build/libmcmetal.dylib
 
   mcopt-unlock:
-    name: mcopt FPS unlock dylib (arm64, ad-hoc signed)
+    name: mcopt jar with FPS unlock (arm64, ad-hoc signed)
     instance_type: mac_mini_m2
-    max_build_duration: 10
+    max_build_duration: 15
     environment:
       xcode: latest
     scripts:
-      - name: Write source file
+      - name: Write sources
         script: |
-          set -euo pipefail
-          mkdir -p build
+          set -eu
+          mkdir -p build/src/mcopt/unlock build/stub/net/fabricmc/loader/api/entrypoint
           cat > build/mcopt_unlock.m <<'OBJC_EOF'
           // mcopt_unlock.m - decouples the game's render rate from the screen's refresh rate.
           //
@@ -618,14 +618,105 @@ workflows:
               NSLog(@"mcopt_unlock: nextDrawable swizzled");
           }
           OBJC_EOF
+          cat > build/stub/net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java <<'JAVA_EOF'
+          package net.fabricmc.loader.api.entrypoint;
+
+          public interface PreLaunchEntrypoint {
+              void onPreLaunch();
+          }
+          JAVA_EOF
+          cat > build/src/mcopt/unlock/UnlockLoader.java <<'JAVA_EOF'
+          package mcopt.unlock;
+
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+          import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+
+          public final class UnlockLoader implements PreLaunchEntrypoint {
+              @Override
+              public void onPreLaunch() {
+                  if (System.getenv("MCOPT_UNLOCK_OFF") != null) {
+                      return;
+                  }
+                  try (InputStream in = UnlockLoader.class.getResourceAsStream("/natives/libmcopt_unlock.dylib")) {
+                      if (in == null) {
+                          System.err.println("mcopt-unlock: libmcopt_unlock.dylib is not in the jar");
+                          return;
+                      }
+                      Path dir = Files.createTempDirectory("mcunlock");
+                      Path file = dir.resolve("libmcopt_unlock.dylib");
+                      Files.copy(in, file, StandardCopyOption.REPLACE_EXISTING);
+                      System.load(file.toAbsolutePath().toString());
+                      System.out.println("mcopt-unlock: loaded " + file);
+                  } catch (Throwable t) {
+                      System.err.println("mcopt-unlock: could not load the dylib: " + t);
+                  }
+              }
+          }
+          JAVA_EOF
       - name: Build and ad-hoc sign libmcopt_unlock.dylib
         script: |
-          set -euo pipefail
+          set -eu
           cd build
           xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -install_name "@rpath/libmcopt_unlock.dylib" -framework UIKit -framework QuartzCore -framework Metal -framework Foundation -o libmcopt_unlock.dylib mcopt_unlock.m
           codesign -f -s - libmcopt_unlock.dylib
           codesign -v libmcopt_unlock.dylib
           vtool -show-build libmcopt_unlock.dylib
-          otool -L libmcopt_unlock.dylib
+      - name: Compile the loader class
+        script: |
+          set -eu
+          if ! command -v javac >/dev/null 2>&1; then
+            brew install openjdk@17
+            export PATH="$(brew --prefix openjdk@17)/bin:$PATH"
+          fi
+          javac -version
+          cd build
+          mkdir -p classes
+          javac --release 17 -d classes stub/net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java src/mcopt/unlock/UnlockLoader.java
+          rm -rf classes/net
+          find classes -type f
+      - name: Put the dylib and loader into the jar
+        script: |
+          set -eu
+          ROOT="$PWD"
+          BASE=""
+          for j in *.jar; do
+            [ -f "$j" ] || continue
+            unzip -l "$j" > build/list.txt
+            if grep -q 'natives/libmcmetal.dylib' build/list.txt; then BASE="$j"; break; fi
+          done
+          if [ -z "$BASE" ]; then
+            echo "ERROR: no jar in the repo root contains natives/libmcmetal.dylib."
+            echo "Upload mcopt-0_3_0-alpha_2-ios.jar to the root of this repo and run again."
+            ls -la
+            exit 1
+          fi
+          echo "base jar: $BASE"
+          OUT="build/$(basename "$BASE" .jar)-unlock.jar"
+          cp "$BASE" "$OUT"
+          rm -rf build/work && mkdir -p build/work/natives
+          cp build/libmcopt_unlock.dylib build/work/natives/
+          cp -R build/classes/mcopt build/work/
+          ( cd build/work && unzip -o -q "$ROOT/$OUT" fabric.mod.json )
+          cat > build/addentry.py <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          j = json.load(open(p))
+          pl = j.setdefault('entrypoints', {}).setdefault('preLaunch', [])
+          if isinstance(pl, str):
+              pl = [pl]
+          if 'mcopt.unlock.UnlockLoader' not in pl:
+              pl.append('mcopt.unlock.UnlockLoader')
+          j['entrypoints']['preLaunch'] = pl
+          open(p, 'w').write(json.dumps(j, indent='\t') + '\n')
+          print('preLaunch:', pl)
+          PY
+          python3 build/addentry.py build/work/fabric.mod.json
+          ( cd build/work && zip -r "$ROOT/$OUT" fabric.mod.json natives/libmcopt_unlock.dylib mcopt )
+          unzip -l "$OUT" > build/final-list.txt
+          grep -E 'libmcmetal|libmcopt_unlock|UnlockLoader|fabric.mod.json' build/final-list.txt
     artifacts:
+      - build/*-unlock.jar
       - build/libmcopt_unlock.dylib
