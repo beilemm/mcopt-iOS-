@@ -682,15 +682,15 @@ workflows:
           set -eu
           ROOT="$PWD"
           BASE=""
-          for j in *.jar; do
-            [ -f "$j" ] || continue
+          for j in $(find . -maxdepth 3 -name '*.jar' -not -path './build/*' -not -path './.git/*' | sort); do
+            echo "checking $j"
             unzip -l "$j" > build/list.txt
             if grep -q 'natives/libmcmetal.dylib' build/list.txt; then BASE="$j"; break; fi
           done
           if [ -z "$BASE" ]; then
-            echo "ERROR: no jar in the repo root contains natives/libmcmetal.dylib."
-            echo "Upload mcopt-0_3_0-alpha_2-ios.jar to the root of this repo and run again."
-            ls -la
+            echo "ERROR: no jar in the repo (root or any folder) contains natives/libmcmetal.dylib."
+            echo "Upload mcopt-0_3_0-alpha_2-ios.jar to the repo, for example into the unlock folder, and run again."
+            find . -maxdepth 3 -not -path './.git/*' | sort
             exit 1
           fi
           echo "base jar: $BASE"
